@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+*.log
+.env
+.env.local
+.venv/
+venv/
+.DS_Store
+
+# Keep the shareable dashboard theme, but never commit local Streamlit secrets.
+.streamlit/*
+!.streamlit/config.toml
+
+# Runtime output is local. Keep only the empty directory placeholders.
+results/*
+!results/.gitkeep
+data/sessions/*
+!data/sessions/.gitkeep
