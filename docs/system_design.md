@@ -132,6 +132,18 @@ The Overall Summary aggregates room count, running state, messages, highlights, 
 
 Missing output directories are created automatically. Runtime outputs are ignored by Git, while `.gitkeep` files preserve the directory structure.
 
+### Highlight Presentation Model
+
+The current Highlights tab, saved text reports, summary CSV, and History page use
+the same result vocabulary: detection reason, readable room name, start/end time,
+duration, chunk range, peak comment count, threshold at peak, and active room
+count. Raw per-chunk and per-room values are kept in expandable details so the
+main dashboard remains scannable.
+
+History loading is defensive. Missing optional files, legacy columns, empty
+summaries, unavailable `actualStartTime`, and absent VOD links produce readable
+empty states rather than stopping the Streamlit app.
+
 ## 12. Current Limitations
 
 - Streamlit is not a persistent background monitoring service.
@@ -141,6 +153,66 @@ Missing output directories are created automatically. Runtime outputs are ignore
 - Twitch, Bilibili, and OCR connectors are not operational.
 - Threshold-based detection does not understand semantic context.
 
-## 13. Future Extension: MP4 Clipping With ffmpeg
+## 13. Time Display Design
+
+The original UI exposed `chunk_id` as the main time indicator. This is ambiguous for a monitor that can start long after the live stream begins: monitor chunk 4 means the fourth observed monitoring window, not the fourth window of the whole broadcast.
+
+The main UI therefore exposes only two user-facing concepts:
+
+- **Monitor Time**: elapsed time since monitoring began.
+- **Live Time**: elapsed time since the broadcast actually began.
+
+Detailed fields such as monitor chunk ID, UTC start metadata, JST wall time, internal room ID, and VOD URLs remain in Details and saved outputs.
+
+Monitor time is calculated causally:
+
+```text
+monitor_elapsed_seconds = monitor_chunk_id * chunk_duration_seconds
+```
+
+For YouTube, Live Time is calculated when the official `videos.list` response includes `liveStreamingDetails.actualStartTime`:
+
+```text
+live_elapsed_seconds = chunk_wall_time_utc - actualStartTime
+```
+
+Sample CSV and Demo Mode treat their `HH:MM:SS` values as simulated Live Time. They do not invent a real JST wall-clock value.
+
+Generated YouTube VOD links use the approximate Live Time as a `t=` parameter. Accuracy still depends on API timestamps, stream processing delay, DVR availability, clock alignment, and whether the archived video keeps the same timing. If `actualStartTime` is missing, the app displays `unavailable` and does not generate a misleading VOD timestamp.
+
+### UI Refresh And API Polling
+
+Running YouTube rooms and Demo Mode schedule a lightweight Streamlit UI rerun about once per second. Each rerun calculates Live Time from YouTube `actualStartTime` and Monitor Time from the room's persistent `monitor_started_at_utc`.
+
+The refresh timer does not call the YouTube API. API polling is guarded separately and occurs only for explicit `Poll Once`, `Start All`, or `Start room` actions after the room's `next_poll_at` interval allows it. This prevents the display clock from consuming API quota.
+
+Starting an already known room does not overwrite its monitor start timestamp. Stopping preserves the timestamp, while Clear Session creates fresh room state and removes it.
+
+### Warm-up Status Priority
+
+Room status follows this order:
+
+1. Idle when monitoring has not started.
+2. Learning / Warm-up while observed chunks are inside the configured warm-up period or the threshold is unavailable.
+3. Recording when an active post-warm-up highlight includes the current chunk.
+4. Spike, Near threshold, or Normal according to the valid threshold.
+
+Highlight triggers already exclude warm-up rows, so the UI state and detector enforce the same baseline-learning rule.
+
+During warm-up, missing thresholds remain unavailable and cannot trigger a
+highlight. After YouTube warm-up completes, an all-zero baseline receives the
+minimum threshold `1.0`; this allows the room to become Normal without creating a
+false Recording state. The latest calculated `observed_chunk_count`,
+`chunk_counts`, `threshold`, `window_mean`, `status`, `recording`, and
+`warmup_finished` values are written back to each YouTube room state after every
+detection rerun.
+
+### Unified Session History
+
+All data sources use `save_monitoring_session`. A session is valid even when it contains zero highlights. Each saved session includes metadata, parameters, a per-room normalized comment curve, a highlight summary with stable headers, and optional highlight detail files.
+
+The normalized curve stores display names, video IDs, monitor chunk IDs, UTC/JST wall time, Live Time, Monitor Time, comment counts, thresholds, and status. History continues to read older wide-format session curves for backward compatibility while new Sample, Demo, and YouTube sessions share the normalized format.
+
+## 14. Future Extension: MP4 Clipping With ffmpeg
 
 A later phase could maintain timestamp-aligned video segments and pass detected start/end times to ffmpeg for clipping and merging. That work is intentionally outside the current prototype. It must respect platform terms, media rights, synchronization accuracy, storage limits, and failure recovery.

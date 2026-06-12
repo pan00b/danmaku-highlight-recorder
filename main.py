@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import asdict, dataclass
+from datetime import datetime
 import json
 import math
 from pathlib import Path
@@ -42,6 +43,13 @@ class DetectionParams:
     room_display_names: dict[str, str] | None = None
     room_video_ids: dict[str, str] | None = None
     room_live_titles: dict[str, str] | None = None
+    room_channel_titles: dict[str, str] | None = None
+    room_actual_start_times: dict[str, str | None] | None = None
+    room_scheduled_start_times: dict[str, str | None] | None = None
+    room_monitor_started_at_utc: dict[str, str | None] | None = None
+    monitor_started_at_utc: dict[str, str | None] | None = None
+    youtube_actual_start_time_utc: dict[str, str | None] | None = None
+    current_wall_time_utc: str | None = None
     demo_current_chunk: int | None = None
     demo_total_chunks: int | None = None
 
@@ -72,17 +80,170 @@ def calculate_rolling_threshold_series(
     values: pd.Series,
     window_chunks: int,
     std_multiplier: float,
+    min_history_chunks: int = 1,
 ) -> tuple[pd.Series, pd.Series]:
     """Calculate causal thresholds using only chunks before the current row."""
     if window_chunks <= 0:
         raise ValueError("rolling_window_chunks must be greater than zero.")
 
     history = values.astype(float).shift(1)
-    rolling = history.rolling(window=window_chunks, min_periods=1)
+    minimum_history = max(1, min(int(min_history_chunks), int(window_chunks)))
+    rolling = history.rolling(
+        window=window_chunks, min_periods=minimum_history
+    )
     rolling_mean = rolling.mean()
     rolling_std = rolling.std(ddof=0).fillna(0.0)
     thresholds = rolling_mean + std_multiplier * rolling_std
     return thresholds, rolling_mean
+
+
+def format_elapsed_time(seconds: float | int | None) -> str:
+    """Format non-negative elapsed seconds as HH:MM:SS."""
+    if seconds is None or pd.isna(seconds):
+        return "unavailable"
+    total_seconds = max(0, int(seconds))
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def _clock_time_to_seconds(value: object) -> int | None:
+    """Convert sample HH:MM:SS values to elapsed seconds."""
+    if not isinstance(value, str):
+        return None
+    parts = value.strip().split(":")
+    if len(parts) != 3:
+        return None
+    try:
+        hours, minutes, seconds = (int(float(part)) for part in parts)
+    except ValueError:
+        return None
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def _timestamp_to_jst(value: object) -> str | None:
+    """Convert an ISO timestamp to a readable Japan-time value."""
+    timestamp = pd.to_datetime(value, utc=True, errors="coerce")
+    if pd.isna(timestamp):
+        return None
+    return timestamp.tz_convert("Asia/Tokyo").strftime("%Y-%m-%d %H:%M:%S JST")
+
+
+def _elapsed_from_start(timestamp_value: object, start_value: object) -> int | None:
+    """Return elapsed seconds between two ISO timestamps."""
+    timestamp = pd.to_datetime(timestamp_value, utc=True, errors="coerce")
+    start = pd.to_datetime(start_value, utc=True, errors="coerce")
+    if pd.isna(timestamp) or pd.isna(start):
+        return None
+    return max(0, int((timestamp - start).total_seconds()))
+
+
+def _vod_url(video_id: str | None, elapsed_seconds: int | None) -> str | None:
+    if not video_id or elapsed_seconds is None:
+        return None
+    return f"https://www.youtube.com/watch?v={video_id}&t={max(0, elapsed_seconds)}s"
+
+
+def add_time_context(timeline: pd.DataFrame, params: DetectionParams) -> pd.DataFrame:
+    """Add explicit monitor, live and wall-clock time fields to every chunk."""
+    enriched = timeline.copy()
+    enriched["monitor_chunk_id"] = enriched["timeline_position"].astype(int)
+    enriched["monitor_elapsed_seconds"] = (
+        enriched["monitor_chunk_id"] * int(params.chunk_duration_seconds)
+    )
+    enriched["monitor_time_formatted"] = enriched["monitor_elapsed_seconds"].map(
+        format_elapsed_time
+    )
+
+    if params.data_source in {"Sample CSV", "Demo Mode"}:
+        live_seconds = enriched["start_time"].map(_clock_time_to_seconds)
+        enriched["live_elapsed_seconds"] = live_seconds
+        enriched["live_time_formatted"] = live_seconds.map(format_elapsed_time)
+        enriched["wall_time_jst"] = None
+    else:
+        actual_starts = params.room_actual_start_times or {}
+        primary_room = next(
+            (room for room in (params.selected_rooms or []) if actual_starts.get(room)),
+            None,
+        )
+        actual_start = actual_starts.get(primary_room) if primary_room else None
+        enriched["live_elapsed_seconds"] = enriched["start_time"].map(
+            lambda value: _elapsed_from_start(value, actual_start)
+        )
+        enriched["live_time_formatted"] = enriched["live_elapsed_seconds"].map(
+            format_elapsed_time
+        )
+        enriched["wall_time_jst"] = enriched["start_time"].map(_timestamp_to_jst)
+    return enriched
+
+
+def add_highlight_time_context(
+    highlights: list[dict], params: DetectionParams
+) -> list[dict]:
+    """Attach readable timeline and VOD-location fields to highlights."""
+    actual_starts = params.room_actual_start_times or {}
+    monitor_starts = params.room_monitor_started_at_utc or {}
+    video_ids = params.room_video_ids or {}
+    selected_rooms = params.selected_rooms or []
+
+    for highlight in highlights:
+        first = highlight["chunks"][0]
+        last = highlight["chunks"][-1]
+        room_id = highlight["room_id"]
+        reference_room = (
+            room_id
+            if room_id != "multiple_rooms"
+            else next((room for room in selected_rooms if actual_starts.get(room)), None)
+        )
+        monitor_start_seconds = int(first.get("monitor_elapsed_seconds", 0))
+        monitor_end_seconds = int(
+            last.get("monitor_elapsed_seconds", 0) + params.chunk_duration_seconds
+        )
+
+        if params.data_source in {"Sample CSV", "Demo Mode"}:
+            live_start_seconds = _clock_time_to_seconds(first.get("start_time"))
+            live_end_seconds = _clock_time_to_seconds(last.get("end_time"))
+            monitor_start_time_jst = None
+            highlight_start_wall_time_jst = None
+            highlight_end_wall_time_jst = None
+        else:
+            actual_start = actual_starts.get(reference_room) if reference_room else None
+            live_start_seconds = _elapsed_from_start(first.get("start_time"), actual_start)
+            live_end_seconds = _elapsed_from_start(last.get("end_time"), actual_start)
+            monitor_start_time_jst = _timestamp_to_jst(
+                monitor_starts.get(reference_room) if reference_room else None
+            )
+            highlight_start_wall_time_jst = _timestamp_to_jst(
+                first.get("start_time")
+            )
+            highlight_end_wall_time_jst = _timestamp_to_jst(last.get("end_time"))
+
+        highlight.update(
+            {
+                "monitor_start_chunk": int(first.get("monitor_chunk_id", first["chunk_id"])),
+                "monitor_end_chunk": int(last.get("monitor_chunk_id", last["chunk_id"])),
+                "monitor_start_elapsed_seconds": monitor_start_seconds,
+                "monitor_end_elapsed_seconds": monitor_end_seconds,
+                "monitor_start_time_formatted": format_elapsed_time(
+                    monitor_start_seconds
+                ),
+                "monitor_end_time_formatted": format_elapsed_time(monitor_end_seconds),
+                "live_start_elapsed_seconds": live_start_seconds,
+                "live_end_elapsed_seconds": live_end_seconds,
+                "live_start_time_formatted": format_elapsed_time(live_start_seconds),
+                "live_end_time_formatted": format_elapsed_time(live_end_seconds),
+                "monitor_start_time_jst": monitor_start_time_jst,
+                "highlight_start_wall_time_jst": highlight_start_wall_time_jst,
+                "highlight_end_wall_time_jst": highlight_end_wall_time_jst,
+                "youtube_vod_url_at_start": _vod_url(
+                    video_ids.get(reference_room), live_start_seconds
+                ),
+                "youtube_vod_url_at_end": _vod_url(
+                    video_ids.get(reference_room), live_end_seconds
+                ),
+            }
+        )
+    return highlights
 
 
 def build_multi_room_timeline(
@@ -92,6 +253,7 @@ def build_multi_room_timeline(
     threshold_calculation_mode: str = "global",
     rolling_window_chunks: int = 30,
     warmup_chunks: int = 0,
+    minimum_threshold: float | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Aggregate selected rooms and mark per-room comment spikes."""
     if not selected_rooms:
@@ -127,7 +289,10 @@ def build_multi_room_timeline(
         mean_column = f"{room}_rolling_mean"
         if threshold_calculation_mode == "rolling":
             thresholds, rolling_mean = calculate_rolling_threshold_series(
-                timeline[room], rolling_window_chunks, std_multiplier
+                timeline[room],
+                rolling_window_chunks,
+                std_multiplier,
+                min_history_chunks=max(1, warmup_chunks),
             )
             timeline[threshold_column] = thresholds
             timeline[mean_column] = rolling_mean
@@ -141,10 +306,22 @@ def build_multi_room_timeline(
                 f"Unknown threshold_calculation_mode: {threshold_calculation_mode}"
             )
 
+        if minimum_threshold is not None:
+            baseline_ready = timeline["timeline_position"] >= warmup_chunks
+            timeline.loc[baseline_ready, threshold_column] = (
+                timeline.loc[baseline_ready, threshold_column]
+                .fillna(minimum_threshold)
+                .clip(lower=minimum_threshold)
+            )
+        timeline[threshold_column] = timeline[threshold_column].where(
+            timeline[threshold_column] > 0
+        )
+
         spike_column = f"{room}_is_spike"
         timeline[spike_column] = (
             (~timeline["is_warmup"])
             & timeline[threshold_column].notna()
+            & (timeline[threshold_column] > 0)
             & (timeline[room] > timeline[threshold_column])
         )
         spike_columns.append(spike_column)
@@ -299,6 +476,7 @@ def detect_synchronized_highlights(
     synchronized_timeline["is_highlight_trigger"] = (
         (~synchronized_timeline["is_warmup"])
         & synchronized_timeline[threshold_column].notna()
+        & (synchronized_timeline[threshold_column] > 0)
         & (synchronized_timeline["total_comment_count"] > synchronized_timeline[threshold_column])
         & (synchronized_timeline["active_room_count"] >= min_active_rooms)
     )
@@ -330,6 +508,12 @@ def detect_independent_room_highlights(
         room_timeline = timeline[
             [
                 "chunk_id",
+                "monitor_chunk_id",
+                "monitor_elapsed_seconds",
+                "monitor_time_formatted",
+                "live_elapsed_seconds",
+                "live_time_formatted",
+                "wall_time_jst",
                 "start_time",
                 "end_time",
                 "timeline_position",
@@ -385,7 +569,9 @@ def run_detection(data: pd.DataFrame, params: DetectionParams) -> dict:
         params.threshold_calculation_mode,
         rolling_window_chunks,
         params.warmup_chunks,
+        1.0 if params.data_source == "YouTube Live Chat API" else None,
     )
+    timeline = add_time_context(timeline, params)
     global_threshold = None
     room_thresholds = {
         row["room_id"]: (
@@ -402,7 +588,14 @@ def run_detection(data: pd.DataFrame, params: DetectionParams) -> dict:
                 timeline["total_comment_count"],
                 rolling_window_chunks,
                 params.std_multiplier,
+                min_history_chunks=max(1, params.warmup_chunks),
             )
+            if params.data_source == "YouTube Live Chat API":
+                baseline_ready = timeline["timeline_position"] >= params.warmup_chunks
+                thresholds.loc[baseline_ready] = (
+                    thresholds.loc[baseline_ready].fillna(1.0).clip(lower=1.0)
+                )
+            thresholds = thresholds.where(thresholds > 0)
             timeline["total_threshold"] = thresholds
             timeline["total_rolling_mean"] = rolling_mean
             available_thresholds = thresholds.dropna()
@@ -415,13 +608,23 @@ def run_detection(data: pd.DataFrame, params: DetectionParams) -> dict:
             global_threshold = calculate_threshold(
                 timeline, params.std_multiplier, "total_comment_count"
             )
-            timeline["total_threshold"] = global_threshold
+            if params.data_source == "YouTube Live Chat API":
+                global_threshold = max(global_threshold, 1.0)
+            if global_threshold <= 0:
+                global_threshold = None
+            timeline["total_threshold"] = (
+                global_threshold if global_threshold is not None else math.nan
+            )
             timeline["total_rolling_mean"] = float(
                 timeline["total_comment_count"].mean()
             )
         elif params.threshold_mode == "manual_total_count":
             global_threshold = float(params.manual_threshold)
-            timeline["total_threshold"] = global_threshold
+            if global_threshold <= 0:
+                global_threshold = None
+            timeline["total_threshold"] = (
+                global_threshold if global_threshold is not None else math.nan
+            )
             timeline["total_rolling_mean"] = float(
                 timeline["total_comment_count"].mean()
             )
@@ -431,6 +634,7 @@ def run_detection(data: pd.DataFrame, params: DetectionParams) -> dict:
         timeline["is_highlight_trigger"] = (
             (~timeline["is_warmup"])
             & timeline["total_threshold"].notna()
+            & (timeline["total_threshold"] > 0)
             & (timeline["total_comment_count"] > timeline["total_threshold"])
             & (timeline["active_room_count"] >= params.min_active_rooms)
         )
@@ -456,6 +660,8 @@ def run_detection(data: pd.DataFrame, params: DetectionParams) -> dict:
     else:
         raise ValueError(f"Unknown detection_mode: {params.detection_mode}")
 
+    highlights = add_highlight_time_context(highlights, params)
+
     normalized_params = asdict(params)
     normalized_params["selected_rooms"] = selected_rooms
     normalized_params["rolling_window_chunks"] = rolling_window_chunks
@@ -465,10 +671,18 @@ def run_detection(data: pd.DataFrame, params: DetectionParams) -> dict:
     room_statuses = []
     if not timeline.empty:
         latest = timeline.iloc[-1]
+        observed_chunk_count = len(timeline)
         for room in selected_rooms:
             threshold = latest.get(f"{room}_threshold")
             current_count = int(latest[room])
-            if bool(latest.get("is_warmup", False)) or pd.isna(threshold):
+            threshold_is_valid = bool(
+                pd.notna(threshold) and float(threshold) > 0
+            )
+            warmup_finished = bool(
+                observed_chunk_count >= params.warmup_chunks
+                and threshold_is_valid
+            )
+            if not warmup_finished:
                 status = "WARMUP"
             elif current_count >= float(threshold):
                 status = "RED"
@@ -481,16 +695,53 @@ def run_detection(data: pd.DataFrame, params: DetectionParams) -> dict:
                 and highlight["start_chunk"] <= int(latest["chunk_id"])
                 <= highlight["end_chunk"]
                 for highlight in highlights
-            )
+            ) and warmup_finished
+            monitor_elapsed_seconds = int(latest["monitor_elapsed_seconds"])
+            if params.data_source in {"Sample CSV", "Demo Mode"}:
+                live_elapsed_seconds = _clock_time_to_seconds(latest.get("start_time"))
+                wall_time_jst = None
+            else:
+                live_elapsed_seconds = _elapsed_from_start(
+                    latest.get("start_time"),
+                    (params.room_actual_start_times or {}).get(room),
+                )
+                wall_time_jst = _timestamp_to_jst(latest.get("start_time"))
             room_statuses.append(
                 {
                     "room_id": room,
                     "current_comment_count": current_count,
                     "current_threshold": (
-                        float(threshold) if pd.notna(threshold) else None
+                        float(threshold) if threshold_is_valid else None
                     ),
+                    "observed_chunk_count": observed_chunk_count,
+                    "chunk_counts": [int(value) for value in timeline[room].tolist()],
+                    "threshold": float(threshold) if threshold_is_valid else None,
+                    "window_mean": (
+                        float(latest[f"{room}_rolling_mean"])
+                        if pd.notna(latest[f"{room}_rolling_mean"])
+                        else None
+                    ),
+                    "recording": is_recording,
+                    "warmup_finished": warmup_finished,
                     "status": status,
                     "current_chunk_id": int(latest["chunk_id"]),
+                    "monitor_chunk_id": int(latest["monitor_chunk_id"]),
+                    "monitor_elapsed_seconds": monitor_elapsed_seconds,
+                    "monitor_time_formatted": format_elapsed_time(
+                        monitor_elapsed_seconds
+                    ),
+                    "live_elapsed_seconds": live_elapsed_seconds,
+                    "live_time_formatted": format_elapsed_time(live_elapsed_seconds),
+                    "wall_time_jst": wall_time_jst,
+                    "youtube_actual_start_time_utc": (
+                        (params.room_actual_start_times or {}).get(room)
+                    ),
+                    "youtube_scheduled_start_time_utc": (
+                        (params.room_scheduled_start_times or {}).get(room)
+                    ),
+                    "youtube_vod_url_at_time": _vod_url(
+                        (params.room_video_ids or {}).get(room), live_elapsed_seconds
+                    ),
                     "is_recording": is_recording,
                     "rolling_mean": (
                         float(latest[f"{room}_rolling_mean"])
@@ -525,6 +776,41 @@ def save_highlight_results(
     saved_files: list[Path] = []
     summary_rows = []
 
+    def safe_value(value, fallback=""):
+        return fallback if value is None or (isinstance(value, float) and math.isnan(value)) else value
+
+    def readable_number(value, fallback="unavailable") -> str:
+        cleaned = safe_value(value, fallback)
+        if cleaned == fallback:
+            return fallback
+        return f"{float(cleaned):.2f}"
+
+    def duration_seconds(highlight: dict) -> int:
+        start = highlight.get("monitor_start_elapsed_seconds")
+        end = highlight.get("monitor_end_elapsed_seconds")
+        if start is not None and end is not None:
+            return max(0, int(end) - int(start))
+        return max(
+            0,
+            (int(highlight.get("end_chunk", 0)) - int(highlight.get("start_chunk", 0)) + 1)
+            * int(detection_result["params"].get("chunk_duration_seconds", 0)),
+        )
+
+    def sanitize_saved_params(value):
+        if isinstance(value, dict):
+            sanitized = {}
+            for key, item in value.items():
+                lowered = str(key).lower()
+                if any(secret in lowered for secret in ("api_key", "oauth", "access_key", "token")):
+                    if lowered.endswith("_provided"):
+                        sanitized[key] = bool(item)
+                    continue
+                sanitized[key] = sanitize_saved_params(item)
+            return sanitized
+        if isinstance(value, list):
+            return [sanitize_saved_params(item) for item in value]
+        return value
+
     for highlight in highlights:
         chunks = highlight["chunks"]
         room_display_names = detection_result["params"].get(
@@ -535,11 +821,49 @@ def save_highlight_results(
             if highlight["room_id"] == "multiple_rooms"
             else room_display_names.get(highlight["room_id"], highlight["room_id"])
         )
+        duration = duration_seconds(highlight)
+        peak_count = int(
+            highlight.get(
+                "max_total_comment_count", highlight.get("max_comment_count", 0)
+            )
+        )
+        active_rooms = int(
+            highlight.get(
+                "peak_active_room_count",
+                highlight.get("active_room_count", 1),
+            )
+        )
+        live_start = safe_value(highlight.get("live_start_time_formatted"), "unavailable")
+        live_end = safe_value(highlight.get("live_end_time_formatted"), "unavailable")
+        monitor_start = safe_value(
+            highlight.get("monitor_start_time_formatted"), "unavailable"
+        )
+        monitor_end = safe_value(
+            highlight.get("monitor_end_time_formatted"), "unavailable"
+        )
+        start_display = live_start if live_start != "unavailable" else monitor_start
+        end_display = live_end if live_end != "unavailable" else monitor_end
         summary_rows.append(
             {
+                "highlight_id": highlight["highlight_id"],
                 "detection_mode": highlight["detection_mode"],
-                "room_id": highlight["room_id"],
                 "display_name": display_name,
+                "room_id": highlight["room_id"],
+                "detected_reason": highlight["detected_reason"],
+                "start_chunk": highlight["start_chunk"],
+                "end_chunk": highlight["end_chunk"],
+                "duration_seconds": duration,
+                "start_time_display": start_display,
+                "end_time_display": end_display,
+                "vod_start_time": live_start if live_start != "unavailable" else "",
+                "vod_end_time": live_end if live_end != "unavailable" else "",
+                "peak_chunk": highlight["peak_chunk"],
+                "peak_comment_count": peak_count,
+                "threshold_at_peak": safe_value(highlight.get("threshold_at_peak")),
+                "active_room_count": active_rooms,
+                "youtube_vod_url_at_start": safe_value(
+                    highlight.get("youtube_vod_url_at_start")
+                ),
                 "threshold_calculation_mode": detection_result["params"][
                     "threshold_calculation_mode"
                 ],
@@ -547,54 +871,98 @@ def save_highlight_results(
                 "rolling_window_minutes": detection_result["params"][
                     "rolling_window_minutes"
                 ],
-                "highlight_id": highlight["highlight_id"],
-                "start_chunk": highlight["start_chunk"],
-                "end_chunk": highlight["end_chunk"],
+                "monitor_start_chunk": highlight["monitor_start_chunk"],
+                "monitor_end_chunk": highlight["monitor_end_chunk"],
                 "start_time": highlight["start_time"],
                 "end_time": highlight["end_time"],
-                "peak_chunk": highlight["peak_chunk"],
+                "monitor_start_time_jst": highlight["monitor_start_time_jst"],
+                "highlight_start_wall_time_jst": highlight[
+                    "highlight_start_wall_time_jst"
+                ],
+                "highlight_end_wall_time_jst": highlight[
+                    "highlight_end_wall_time_jst"
+                ],
+                "monitor_start_elapsed_seconds": highlight[
+                    "monitor_start_elapsed_seconds"
+                ],
+                "monitor_end_elapsed_seconds": highlight[
+                    "monitor_end_elapsed_seconds"
+                ],
+                "live_start_elapsed_seconds": highlight[
+                    "live_start_elapsed_seconds"
+                ],
+                "live_end_elapsed_seconds": highlight["live_end_elapsed_seconds"],
+                "live_start_time_formatted": highlight[
+                    "live_start_time_formatted"
+                ],
+                "live_end_time_formatted": highlight["live_end_time_formatted"],
+                "monitor_start_time_formatted": highlight[
+                    "monitor_start_time_formatted"
+                ],
+                "monitor_end_time_formatted": highlight[
+                    "monitor_end_time_formatted"
+                ],
+                "youtube_vod_url_at_end": highlight["youtube_vod_url_at_end"],
                 "max_comment_count": highlight["max_comment_count"],
-                "threshold_at_peak": highlight["threshold_at_peak"],
-                "detected_reason": highlight["detected_reason"],
             }
         )
 
+        threshold_text = readable_number(highlight.get("threshold_at_peak"))
+        jst_start = safe_value(highlight.get("highlight_start_wall_time_jst"), "unavailable")
+        jst_end = safe_value(highlight.get("highlight_end_wall_time_jst"), "unavailable")
+        vod_start_url = safe_value(highlight.get("youtube_vod_url_at_start"), "unavailable")
         content = [
-            f"detection mode: {highlight['detection_mode']}",
-            f"room id: {highlight['room_id']}",
-            f"display name: {display_name}",
-            f"highlight id: {highlight['highlight_id']}",
-            f"detected reason: {highlight['detected_reason']}",
-            f"start chunk: {highlight['start_chunk']}",
-            f"end chunk: {highlight['end_chunk']}",
-            f"start time: {highlight['start_time']}",
-            f"end time: {highlight['end_time']}",
-            f"included chunks: {highlight['included_chunks']}",
-            f"threshold at peak: {highlight['threshold_at_peak']}",
+            highlight["highlight_id"].replace("highlight_", "Highlight ").title(),
+            "",
+            f"Detection mode: {highlight['detection_mode']}",
+            f"Room: {display_name}",
+            f"Reason: {highlight['detected_reason']}",
+            "",
+            "Time",
+            "",
+            f"Start: {start_display}",
+            f"End: {end_display}",
+            f"Duration: {duration}s",
+            f"Wall time JST: {jst_start} - {jst_end}",
+            f"VOD URL: {vod_start_url}",
+            "",
+            "Peak",
+            "",
+            f"Peak chunk: {highlight['peak_chunk']}",
+            f"Peak comment count: {peak_count}",
+            f"Threshold at peak: {threshold_text}",
+            f"Active rooms: {active_rooms}",
+            "",
+            "Included chunks",
+            "",
         ]
-        if highlight["detection_mode"] == "synchronized_event":
-            content.extend(
-                [
-                    "comment_count list: "
-                    + str([int(chunk["total_comment_count"]) for chunk in chunks]),
-                    "total_comment_count list: "
-                    + str([int(chunk["total_comment_count"]) for chunk in chunks]),
-                    "active_room_count list: "
-                    + str([int(chunk["active_room_count"]) for chunk in chunks]),
-                ]
+        threshold_column = (
+            "total_threshold"
+            if highlight["detection_mode"] == "synchronized_event"
+            else f"{highlight['room_id']}_threshold"
+        )
+        count_column = (
+            "total_comment_count"
+            if highlight["detection_mode"] == "synchronized_event"
+            else "comment_count"
+        )
+        for chunk in chunks:
+            content.append(
+                f"chunk {int(chunk.get('monitor_chunk_id', chunk.get('chunk_id', 0)))}: "
+                f"total={int(chunk.get(count_column, 0))}, "
+                f"threshold={readable_number(chunk.get(threshold_column))}"
             )
+        content.extend(["", "Per-room reaction", ""])
+        if highlight["detection_mode"] == "synchronized_event":
             rooms_for_file = selected_rooms
         else:
-            content.append(
-                "comment_count list: "
-                + str([int(chunk["comment_count"]) for chunk in chunks])
-            )
-            rooms_for_file = []
+            rooms_for_file = [highlight["room_id"]]
 
         for room in rooms_for_file:
+            room_name = room_display_names.get(room, room)
+            room_values = [int(chunk.get(room, chunk.get("comment_count", 0))) for chunk in chunks]
             content.append(
-                f"{room} comment_count list: "
-                + str([int(chunk[room]) for chunk in chunks])
+                f"{room_name}: max={max(room_values) if room_values else 0}"
             )
 
         output_path = results_dir / f"{highlight['highlight_id']}.txt"
@@ -602,21 +970,43 @@ def save_highlight_results(
         saved_files.append(output_path)
 
     summary_columns = [
+        "highlight_id",
         "detection_mode",
-        "room_id",
         "display_name",
+        "room_id",
+        "detected_reason",
+        "start_chunk",
+        "end_chunk",
+        "duration_seconds",
+        "start_time_display",
+        "end_time_display",
+        "vod_start_time",
+        "vod_end_time",
+        "peak_chunk",
+        "peak_comment_count",
+        "threshold_at_peak",
+        "active_room_count",
+        "youtube_vod_url_at_start",
         "threshold_calculation_mode",
         "warmup_chunks",
         "rolling_window_minutes",
-        "highlight_id",
-        "start_chunk",
-        "end_chunk",
+        "monitor_start_chunk",
+        "monitor_end_chunk",
         "start_time",
         "end_time",
-        "peak_chunk",
+        "monitor_start_time_jst",
+        "highlight_start_wall_time_jst",
+        "highlight_end_wall_time_jst",
+        "monitor_start_elapsed_seconds",
+        "monitor_end_elapsed_seconds",
+        "live_start_elapsed_seconds",
+        "live_end_elapsed_seconds",
+        "live_start_time_formatted",
+        "live_end_time_formatted",
+        "monitor_start_time_formatted",
+        "monitor_end_time_formatted",
+        "youtube_vod_url_at_end",
         "max_comment_count",
-        "threshold_at_peak",
-        "detected_reason",
     ]
     summary_path = results_dir / "highlight_summary.csv"
     pd.DataFrame(summary_rows, columns=summary_columns).to_csv(
@@ -626,7 +1016,11 @@ def save_highlight_results(
 
     params_path = results_dir / "params.json"
     params_path.write_text(
-        json.dumps(detection_result["params"], indent=2, ensure_ascii=False),
+        json.dumps(
+            sanitize_saved_params(detection_result["params"]),
+            indent=2,
+            ensure_ascii=False,
+        ),
         encoding="utf-8",
     )
     saved_files.append(params_path)

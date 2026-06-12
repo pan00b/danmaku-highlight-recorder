@@ -15,6 +15,8 @@ The project focuses on comment statistics and highlight time ranges. It does not
 - Official YouTube Live Chat API connector prototype
 - Result export and local monitoring history
 - Plotly charts for totals, rooms, thresholds, warm-up, and highlights
+- Product-style Highlight Cards with readable reasons, time ranges, peak data,
+  threshold comparisons, active-room counts, and expandable reactions
 
 ## Detection Modes
 
@@ -104,6 +106,40 @@ All connectors normalize data to the same schema:
 | `comment_count` | Comments observed in that chunk |
 
 The bundled sample contains 60 ten-second chunks for three rooms, synchronized highlight regions, and isolated single-room noise.
+
+## Time Concepts
+
+- **Monitor Time** is the time elapsed since the user started the current monitoring session.
+- **Live Time** is the time elapsed since the live stream actually started.
+- Monitor chunk IDs are relative to the monitoring session and should not be used alone to locate VOD playback.
+- Sample CSV and Demo Mode use the CSV `start_time` and `end_time` values as simulated Live Time.
+- When YouTube `actualStartTime` is available, the dashboard calculates approximate Live Time and generates VOD links with timestamp parameters.
+- If `actualStartTime` is unavailable, Live Time is shown as `unavailable`; wall-clock JST and Monitor Time are still retained when possible.
+
+Room Cards keep the main view simple by showing Live Time and Monitor Time. Internal chunk IDs, UTC metadata, video IDs, and VOD URLs remain in Details and exported result files.
+
+While a YouTube room or Demo Mode is running, the UI refreshes its clock display approximately once per second. This UI auto-refresh is separate from YouTube API polling: it does not request live-chat messages every second. API calls remain limited to explicit start/poll actions and YouTube's polling interval.
+
+New monitoring sessions begin in the **Learning / Warm-up** state. Warm-up chunks build the baseline and cannot trigger highlights. Normal, Near threshold, Spike, and Recording states are available only after the warm-up requirement is satisfied and a valid threshold exists.
+
+Thresholds that are missing, NaN, zero, or negative are treated as unavailable. They display as `Learning baseline...` and cannot trigger Recording. Each YouTube room keeps its own observed chunks, threshold, rolling mean, warm-up completion, and recording state, which are recalculated after every observed chunk.
+
+Save Results uses one session format for Sample CSV, Demo Mode, and YouTube. YouTube sessions are saved even when no highlight is detected, so History can still show room activity, API polls, timing, and the zero-highlight result.
+
+## Result Presentation
+
+The Highlights tab starts with a readable timeline and then shows one card per
+detected interval. Each card explains the detection reason, room, start/end time,
+duration, peak chunk, peak comment count, threshold at the peak, and active room
+count. Included chunks, per-room reactions, and available VOD links remain inside
+an expandable Details area.
+
+History reuses the same card format. New and legacy sessions degrade gracefully
+when optional fields, VOD timestamps, or detail files are unavailable.
+
+`highlight_summary.csv` remains machine-readable. Each `highlight_NNN.txt` is a
+human-readable report organized into Time, Peak, Included chunks, and Per-room
+reaction sections.
 
 ## Screenshots
 

@@ -21,6 +21,17 @@ class YouTubeConnectorError(RuntimeError):
     """A readable error returned by the official YouTube API."""
 
 
+def should_poll_youtube_room(
+    action: str | None, room_state: dict, now_seconds: float
+) -> bool:
+    """Allow API calls only for explicit actions after the polling interval."""
+    return bool(
+        action in {"poll", "start_all", "start_room"}
+        and room_state.get("running")
+        and now_seconds >= float(room_state.get("next_poll_at", 0))
+    )
+
+
 def parse_youtube_video_id(value: str) -> str:
     """Extract an 11-character video ID from common YouTube URL formats."""
     candidate = value.strip()
@@ -69,12 +80,19 @@ def _api_get(resource: str, params: dict, timeout_seconds: int = 15) -> dict:
     return payload
 
 
-def resolve_youtube_live_chat(youtube_url: str, api_key: str) -> dict:
-    """Resolve a public live URL into video metadata and activeLiveChatId."""
+def get_youtube_video_metadata(video_id: str, api_key: str) -> dict:
+    """Fetch safe video and live timing metadata with official videos.list."""
     if not api_key.strip():
-        raise ValueError("Enter a YouTube Data API key before starting monitoring.")
+        return {
+            "video_id": parse_youtube_video_id(video_id),
+            "title": None,
+            "channel_title": None,
+            "actual_start_time": None,
+            "scheduled_start_time": None,
+            "live_chat_id": None,
+        }
 
-    video_id = parse_youtube_video_id(youtube_url)
+    video_id = parse_youtube_video_id(video_id)
     payload = _api_get(
         "videos",
         {
@@ -91,21 +109,28 @@ def resolve_youtube_live_chat(youtube_url: str, api_key: str) -> dict:
 
     item = items[0]
     details = item.get("liveStreamingDetails", {})
-    live_chat_id = details.get("activeLiveChatId")
-    if not live_chat_id:
+    snippet = item.get("snippet", {})
+    return {
+        "video_id": video_id,
+        "live_chat_id": details.get("activeLiveChatId"),
+        "title": snippet.get("title", video_id),
+        "channel_title": snippet.get("channelTitle", "Unknown channel"),
+        "actual_start_time": details.get("actualStartTime"),
+        "scheduled_start_time": details.get("scheduledStartTime"),
+    }
+
+
+def resolve_youtube_live_chat(youtube_url: str, api_key: str) -> dict:
+    """Resolve a public live URL into video metadata and activeLiveChatId."""
+    if not api_key.strip():
+        raise ValueError("Enter a YouTube Data API key before starting monitoring.")
+    metadata = get_youtube_video_metadata(youtube_url, api_key)
+    if not metadata.get("live_chat_id"):
         raise YouTubeConnectorError(
             "This video has no active live chat. It may be offline, scheduled, "
             "ended, private, or chat may be disabled."
         )
-
-    snippet = item.get("snippet", {})
-    return {
-        "video_id": video_id,
-        "live_chat_id": live_chat_id,
-        "title": snippet.get("title", video_id),
-        "channel_title": snippet.get("channelTitle", "Unknown channel"),
-        "actual_start_time": details.get("actualStartTime"),
-    }
+    return metadata
 
 
 def get_live_chat_id(video_id: str, api_key: str) -> str:
@@ -185,15 +210,24 @@ def update_youtube_room_state(
     updated.setdefault("api_polls", 0)
 
     if not updated.get("live_chat_id"):
-        metadata = resolve_youtube_live_chat(updated["video_id"], api_key)
+        metadata = get_youtube_video_metadata(updated["video_id"], api_key)
         updated.update(
             {
                 "live_chat_id": metadata["live_chat_id"],
                 "title": metadata["title"],
                 "channel_title": metadata["channel_title"],
                 "actual_start_time": metadata.get("actual_start_time"),
+                "youtube_actual_start_time_utc": metadata.get("actual_start_time"),
+                "scheduled_start_time": metadata.get("scheduled_start_time"),
             }
         )
+        if not metadata.get("live_chat_id"):
+            updated["running"] = False
+            updated["last_error"] = (
+                "This video has no active live chat. Live timing metadata was "
+                "loaded when available."
+            )
+            return updated
 
     poll_result = poll_live_chat_messages(
         updated["live_chat_id"], api_key, updated.get("next_page_token")
@@ -225,29 +259,56 @@ def update_youtube_room_state(
     return updated
 
 
-def room_state_to_chunk_dataframe(
-    room_id: str,
+def ensure_room_chunks_up_to_now(
     room_state: dict,
+    now_utc: datetime | pd.Timestamp | None,
     chunk_duration_seconds: int,
-    now: datetime | None = None,
-) -> pd.DataFrame:
-    """Convert one monitored room into zero-filled normalized chunks."""
+) -> dict:
+    """Persist every wall-clock chunk, including windows with zero comments."""
+    if chunk_duration_seconds <= 0:
+        raise ValueError("chunk_duration_seconds must be greater than zero.")
+
     started_at = pd.to_datetime(
-        room_state.get("monitor_started_at"), utc=True, errors="coerce"
+        room_state.get("monitor_started_at_utc")
+        or room_state.get("monitor_started_at"),
+        utc=True,
+        errors="coerce",
     )
     if pd.isna(started_at):
-        return empty_normalized_dataframe("This room has not started monitoring yet.")
+        return room_state
 
-    current_time = pd.Timestamp(now or datetime.now(timezone.utc))
+    current_time = pd.Timestamp(now_utc or datetime.now(timezone.utc))
     if current_time.tzinfo is None:
         current_time = current_time.tz_localize("UTC")
     else:
         current_time = current_time.tz_convert("UTC")
-    maximum_chunk = max(
-        0, int((current_time - started_at).total_seconds() // chunk_duration_seconds)
-    )
+    elapsed_seconds = max(0.0, (current_time - started_at).total_seconds())
+    expected_chunk_count = int(elapsed_seconds // chunk_duration_seconds) + 1
 
-    counts: dict[int, int] = {}
+    records_by_id = {
+        int(record["monitor_chunk_id"]): dict(record)
+        for record in room_state.get("chunk_records", [])
+        if "monitor_chunk_id" in record
+    }
+    for chunk_id in range(expected_chunk_count):
+        if chunk_id in records_by_id:
+            continue
+        start = started_at + pd.Timedelta(
+            seconds=chunk_id * chunk_duration_seconds
+        )
+        end = start + pd.Timedelta(seconds=chunk_duration_seconds)
+        records_by_id[chunk_id] = {
+            "monitor_chunk_id": chunk_id,
+            "chunk_start_wall_time_utc": start.isoformat(),
+            "chunk_end_wall_time_utc": end.isoformat(),
+            "chunk_start_wall_time_jst": start.tz_convert("Asia/Tokyo").isoformat(),
+            "chunk_end_wall_time_jst": end.tz_convert("Asia/Tokyo").isoformat(),
+            "comment_count": 0,
+        }
+
+    records = [records_by_id[index] for index in sorted(records_by_id)]
+    for record in records:
+        record["comment_count"] = 0
     for message in room_state.get("messages", []):
         published_at = pd.to_datetime(
             message.get("published_at"), utc=True, errors="coerce"
@@ -257,23 +318,41 @@ def room_state_to_chunk_dataframe(
         chunk_id = int(
             (published_at - started_at).total_seconds() // chunk_duration_seconds
         )
-        if chunk_id <= maximum_chunk:
-            counts[chunk_id] = counts.get(chunk_id, 0) + 1
+        if 0 <= chunk_id < len(records):
+            records[chunk_id]["comment_count"] += 1
 
-    rows = []
-    for chunk_id in range(maximum_chunk + 1):
-        start = started_at + pd.Timedelta(seconds=chunk_id * chunk_duration_seconds)
-        rows.append(
-            {
-                "chunk_id": chunk_id,
-                "start_time": start.isoformat(),
-                "end_time": (
-                    start + pd.Timedelta(seconds=chunk_duration_seconds)
-                ).isoformat(),
-                "room_id": room_id,
-                "comment_count": counts.get(chunk_id, 0),
-            }
-        )
+    room_state["chunk_records"] = records
+    room_state["chunk_counts"] = [
+        int(record["comment_count"]) for record in records
+    ]
+    room_state["observed_chunk_count"] = len(records)
+    room_state["current_monitor_chunk_id"] = expected_chunk_count - 1
+    return room_state
+
+
+def room_state_to_chunk_dataframe(
+    room_id: str,
+    room_state: dict,
+    chunk_duration_seconds: int,
+    now: datetime | None = None,
+) -> pd.DataFrame:
+    """Convert one monitored room into zero-filled normalized chunks."""
+    ensure_room_chunks_up_to_now(
+        room_state, now or datetime.now(timezone.utc), chunk_duration_seconds
+    )
+    records = room_state.get("chunk_records", [])
+    if not records:
+        return empty_normalized_dataframe("This room has not started monitoring yet.")
+    rows = [
+        {
+            "chunk_id": int(record["monitor_chunk_id"]),
+            "start_time": record["chunk_start_wall_time_utc"],
+            "end_time": record["chunk_end_wall_time_utc"],
+            "room_id": room_id,
+            "comment_count": int(record["comment_count"]),
+        }
+        for record in records
+    ]
     return normalize_comment_dataframe(pd.DataFrame(rows))
 
 

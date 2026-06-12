@@ -2,7 +2,7 @@
 
 - [ ] `python validate_project.py` を実行し、すべて `[OK]` になることを確認する
 - [ ] `run_demo_check.bat` が最後まで正常終了することを確認する
-- [ ] Demo Mode の Monitor と Charts のスクリーンショットを撮る
+- [ ] Demo Mode の Monitor、Charts、Highlights のスクリーンショットを撮る
 - [ ] README の Screenshots に最新画像を追加する
 - [ ] API key、token、`.env`、`.env.local` が含まれていないことを確認する
 - [ ] `results/` の生成物をコミットしない
